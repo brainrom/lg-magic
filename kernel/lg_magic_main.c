@@ -315,38 +315,40 @@ static void lgmagic_scd_cache_store(const char *uniq, const u8 *raw)
 	spin_unlock_irqrestore(&lgmagic_scd_cache_lock, flags);
 }
 
-/* A blob keeps its raw-frame calibration; the SCD supplies zero-config data. */
 static void lgmagic_apply_scd(struct lgmagic_drvdata *drvdata,
 			      const s64 gyro_matrix[3][3],
-			      const s64 accel_matrix[3][3],
-			      const s64 gyro_remap[3][3],
-			      const s64 gyro_scale[3],
-			      const s64 accel_scale[3], s64 sample_dt)
+			      const s64 accel_remap[3][3],
+			      const s64 accel_counts_per_g[3], s64 sample_dt)
 {
-	int i;
+	bool accel_scale_ok = accel_counts_per_g[0] &&
+			      accel_counts_per_g[1] &&
+			      accel_counts_per_g[2];
 
 	/* The sample period describes the stream, not the sensor frame. */
-	if (sample_dt > 0)
-		drvdata->airmouse.dt = sample_dt;
-
-	/* The accelerometer scale describes the sensor, not the gyro blob. */
-	for (i = 0; i < 3; i++)
-		drvdata->airmouse.accel_scale[i] = accel_scale[i];
-
-	if (drvdata->blob_valid)
-		return;
+	drvdata->airmouse.dt = sample_dt;
 
 	memcpy(drvdata->airmouse.gyro_matrix, gyro_matrix,
 	       sizeof(drvdata->airmouse.gyro_matrix));
-	memcpy(drvdata->airmouse.accel_matrix, accel_matrix,
-	       sizeof(drvdata->airmouse.accel_matrix));
-	for (i = 0; i < 3; i++)
-		drvdata->airmouse.gyro_scale[i] = gyro_scale[i];
-	lgmagic_airmouse_set_remap(&drvdata->airmouse, gyro_remap);
+	memset(drvdata->airmouse.accel_bias, 0,
+	       sizeof(drvdata->airmouse.accel_bias));
+	lgmagic_airmouse_set_gyro_frame(&drvdata->airmouse, gyro_matrix);
+
+	if (accel_scale_ok)
+	{
+		lgmagic_build_accel_transform(drvdata->airmouse.accel_matrix,
+					      accel_remap, accel_counts_per_g);
+		drvdata->airmouse.accel_gate = LGMAGIC_ACCEL_GATE_Q16;
+	}
+	else
+	{
+		/* No per-axis scale: keep the rotation for direction only. */
+		memcpy(drvdata->airmouse.accel_matrix, accel_remap,
+		       sizeof(drvdata->airmouse.accel_matrix));
+		drvdata->airmouse.accel_gate = 0;
+	}
+
 	drvdata->airmouse.gravity_valid = 0;
-	drvdata->airmouse.gyro_matrix_valid = 1;
 	drvdata->airmouse.accel_matrix_valid = 1;
-	drvdata->airmouse.gyro_valid = 1;
 	drvdata->airmouse.auto_bias = 1;
 	drvdata->pointer_ready = true;
 }
@@ -378,9 +380,8 @@ static void lgmagic_scd_chunk(struct hid_device *hdev, u8 *data, int size)
 {
 	struct lgmagic_drvdata *drvdata = hid_get_drvdata(hdev);
 	unsigned long flags;
-	s64 gyro_matrix[3][3], accel_matrix[3][3], gyro_remap[3][3];
-	s64 gyro_scale[3], accel_scale[3];
-	s64 sample_dt = LGMAGIC_DEFAULT_DT;
+	s64 gyro_matrix[3][3], accel_remap[3][3], accel_scale[3];
+	s64 sample_dt = 0;
 	u8 raw[LGMAGIC_SCD_SIZE];
 	size_t len, total;
 	bool complete = false;
@@ -410,13 +411,12 @@ static void lgmagic_scd_chunk(struct hid_device *hdev, u8 *data, int size)
 		drvdata->scd_expected = false;
 		drvdata->scd_done = true;
 		complete = true;
-		parsed = lgmagic_parse_scd_matrices(drvdata->scd, total,
-						    gyro_matrix,
-						    accel_matrix,
-						    gyro_remap,
-						    gyro_scale,
-						    accel_scale,
-						    &sample_dt) == 0;
+		if (!drvdata->blob_valid)
+			parsed = lgmagic_parse_scd(drvdata->scd, total,
+							    gyro_matrix,
+							    accel_remap,
+							    accel_scale,
+							    &sample_dt) == 0;
 		if (parsed)
 			memcpy(raw, drvdata->scd, sizeof(raw));
 	}
@@ -430,16 +430,21 @@ static void lgmagic_scd_chunk(struct hid_device *hdev, u8 *data, int size)
 	lgmagic_dev_info(&hdev->dev, "SCD complete: %zu bytes", total);
 	cancel_delayed_work(&drvdata->scd_retry);
 
+	if (drvdata->blob_valid)
+	{
+		lgmagic_dev_info(&hdev->dev,
+				 "SCD stored for diagnostics; blob calibration is active");
+		return;
+	}
+
 	if (parsed)
 	{
 		lgmagic_scd_cache_store(hdev->uniq, raw);
-		lgmagic_apply_scd(drvdata, gyro_matrix, accel_matrix,
-				  gyro_remap, gyro_scale, accel_scale,
-				  sample_dt);
+		lgmagic_apply_scd(drvdata, gyro_matrix, accel_remap,
+				  accel_scale, sample_dt);
 		lgmagic_dev_info(&hdev->dev,
-				 "SCD accepted, gyro scale %lld/%lld/%lld, "
-				 "accel counts/g %lld/%lld/%lld, dt %lld (Q16.16)",
-				 gyro_scale[0], gyro_scale[1], gyro_scale[2],
+				 "SCD accepted, accel counts/g %lld/%lld/%lld, "
+				 "dt %lld (Q16.16)",
 				 accel_scale[0], accel_scale[1], accel_scale[2],
 				 sample_dt);
 		return;
@@ -853,8 +858,7 @@ static void lgmagic_scd_retry_work(struct work_struct *work){
 	struct lgmagic_drvdata *drvdata =
 		container_of(work, struct lgmagic_drvdata, scd_retry.work);
 
-	if (drvdata->shutdown || drvdata->scd_done ||
-	    drvdata->blob_valid)
+	if (drvdata->shutdown || drvdata->scd_done)
 		return;
 
 	if (drvdata->scd_retries++ >= LGMAGIC_SCD_RETRIES)
@@ -882,7 +886,7 @@ static void lgmagic_startup_work(struct work_struct *work)
 
 	lgmagic_startup_commands(drvdata);
 
-	if (!drvdata->blob_valid && !drvdata->scd_done)
+	if (!drvdata->scd_done)
 		schedule_delayed_work(&drvdata->scd_retry,
 				      msecs_to_jiffies(LGMAGIC_SCD_RETRY_MS));
 }
@@ -902,44 +906,57 @@ static void lgmagic_calib_name(const char *uniq, char *out, size_t out_size)
 static int lgmagic_load_fw(const char *fwname, struct device *dev, struct lgmagic_drvdata *drvdata)
 {
 	const struct firmware *fw;
-	s64 bias[3], scale[3];
-	int ret, i;
+	struct lgmagic_calib_data calib;
+	int ret;
 
 	ret = request_firmware(&fw, fwname, dev);
 	if (ret)
 		return ret;
 
-	ret = lgmagic_parse_calib_phys(bias, scale, fw->data, fw->size);
+	ret = lgmagic_parse_calib_blob(fw->data, fw->size, &calib);
 	release_firmware(fw);
 
 	if (ret)
 	{
-		lgmagic_dev_warn(dev, "Calibration %s is invalid or has zero scale; falling back to SCD", fwname);
+		lgmagic_dev_warn(dev, "Calibration %s is invalid; falling back to SCD",
+				 fwname);
 		return ret;
 	}
 
-	for (i = 0; i < 3; i++)
+	memcpy(drvdata->airmouse.gyro_bias, calib.gyro_bias,
+	       sizeof(drvdata->airmouse.gyro_bias));
+	/* The blob matrices map raw coordinates into the pointer frame. */
+	lgmagic_airmouse_set_blob_frame(&drvdata->airmouse, calib.gyro_matrix);
+
+	if (calib.accel_valid)
 	{
-		drvdata->airmouse.gyro_bias[i] = bias[i];
-		drvdata->airmouse.gyro_scale[i] = scale[i];
-		drvdata->airmouse.gyro_matrix[i][i] = scale[i];
+		memcpy(drvdata->airmouse.accel_matrix, calib.accel_matrix,
+		       sizeof(drvdata->airmouse.accel_matrix));
+		memcpy(drvdata->airmouse.accel_bias, calib.accel_bias,
+		       sizeof(drvdata->airmouse.accel_bias));
+		drvdata->airmouse.accel_matrix_valid = 1;
+		drvdata->airmouse.accel_gate = LGMAGIC_ACCEL_GATE_Q16;
+	}
+	else
+	{
+		memset(drvdata->airmouse.accel_matrix, 0,
+		       sizeof(drvdata->airmouse.accel_matrix));
+		memset(drvdata->airmouse.accel_bias, 0,
+		       sizeof(drvdata->airmouse.accel_bias));
+		drvdata->airmouse.accel_matrix_valid = 0;
+		drvdata->airmouse.accel_gate = 0;
+		lgmagic_dev_warn(dev,
+				 "Calibration %s has no accelerometer matrix; "
+				 "the accelerometer uses raw axes and no "
+				 "magnitude gate", fwname);
 	}
 
-	/* The blob is raw-frame: no SCD remap, raw accelerometer. */
-	drvdata->airmouse.pointing[0] = 0;
-	drvdata->airmouse.pointing[1] = LGMAGIC_FP_ONE;
-	drvdata->airmouse.pointing[2] = 0;
-	drvdata->airmouse.accel_matrix_valid = 0;
-	memset(drvdata->airmouse.accel_scale, 0,
-	       sizeof(drvdata->airmouse.accel_scale));
 	drvdata->airmouse.gravity_valid = 0;
-	drvdata->airmouse.gyro_matrix_valid = 1;
-	drvdata->airmouse.gyro_valid = 1;
-	drvdata->airmouse.dt = LGMAGIC_DEFAULT_DT;
+	drvdata->airmouse.dt = calib.sample_dt;
 	drvdata->blob_valid = true;
 	drvdata->pointer_ready = true;
 
-	lgmagic_dev_info(dev, "Loaded LG Magic physical calibration from %s", fwname);
+	lgmagic_dev_info(dev, "Loaded LG Magic v2 calibration from %s", fwname);
 
 	return 0;
 }
@@ -993,20 +1010,20 @@ static int lgmagic_probe(struct hid_device *hdev, const struct hid_device_id *id
 		lgmagic_load_fw("lg_magic_calib.bin", &hdev->dev, drvdata);
 loaded:
 
+	if (!drvdata->blob_valid)
 	{
-		s64 cached_gyro[3][3], cached_accel[3][3], cached_remap[3][3];
-		s64 cached_gyro_scale[3], cached_accel_scale[3], cached_dt;
+		s64 cached_gyro[3][3], cached_accel_remap[3][3];
+		s64 cached_accel_scale[3], cached_dt;
 		u8 cached_raw[LGMAGIC_SCD_SIZE];
 
 		/* A cache hit means no new F9 17 request. */
 		if (lgmagic_scd_cache_lookup(hdev->uniq, cached_raw) &&
-		    !lgmagic_parse_scd_matrices(cached_raw, sizeof(cached_raw),
-						cached_gyro, cached_accel,
-						cached_remap, cached_gyro_scale,
+		    !lgmagic_parse_scd(cached_raw, sizeof(cached_raw),
+						cached_gyro, cached_accel_remap,
 						cached_accel_scale, &cached_dt))
 		{
-			lgmagic_apply_scd(drvdata, cached_gyro, cached_accel,
-					  cached_remap, cached_gyro_scale,
+			lgmagic_apply_scd(drvdata, cached_gyro,
+					  cached_accel_remap,
 					  cached_accel_scale, cached_dt);
 			spin_lock_irqsave(&drvdata->lock, flags);
 			memcpy(drvdata->scd, cached_raw, sizeof(cached_raw));

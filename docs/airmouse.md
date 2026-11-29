@@ -21,8 +21,8 @@ The driver requests the SCD with `F9 17` and uses:
 - gyroscope matrix at floats 24..32.
 
 The report period drives the cursor gain, gravity propagation and auto-bias.
-The matrices provide the device-frame rotation; the gyro columns also give the
-per-axis gyro scales. The accelerometer tail gives the scale:
+The matrices provide the device-frame calibration. The accelerometer tail
+gives the scale:
 
 ```
 counts/g = g * reference / coefficient
@@ -30,8 +30,8 @@ counts/g = g * reference / coefficient
 
 If the tail is missing or implausible, the scale is unknown and the magnitude
 gate is skipped. Matrices must decompose into a proper rotation and per-axis
-scales; invalid payloads are rejected. A validated table is cached by MAC and
-re-parsed on reconnect.
+scales, and the report period must be 1..100 ms; any invalid field rejects the
+whole table. A validated table is cached by MAC and re-parsed on reconnect.
 
 The SCD has no per-unit gyro bias; the driver learns it while the remote is
 still. A valid calibration blob disables auto-bias and keeps its measured bias.
@@ -40,11 +40,29 @@ still. A valid calibration blob disables auto-bias and keeps its measured bias.
 
 ### Blob format
 
-Version 1 is a 40-byte little-endian fixed-point record: magic `LGC2`,
-version 1, size 40, `gyro_bias[3]` in raw counts and `gyro_scale[3]` in
-deg/s per count. Two legacy fields (`alpha`, `mouse_k`) are ignored. Only
-`gyro_bias` and `gyro_scale` are physical. A zero or negative scale makes the
-blob invalid; a zero bias is valid and disables auto-bias.
+The kernel accepts only the 108-byte v2 record: magic `LGC3`, version 2,
+size 108. The converter upgrades the old 40-byte v1 blob (magic `LGC2`) and
+the eight-float legacy format; install the converted v2 file.
+
+| Field | Unit |
+|---|---|
+| `gyro_bias[3]` | raw counts |
+| `gyro_matrix[9]` | rad/s per count, row-major |
+| `accel_bias[3]` | raw counts |
+| `accel_matrix[9]` | m/s² per count, row-major |
+| `sample_dt` | seconds per report (1..100 ms) |
+
+Both matrices map raw sensor coordinates into the pointer frame. The fixed
+pointing axis is +Y in that frame. The matrices must be a proper rotation
+times positive per-axis scales, the same form the SCD parser produces;
+reflections and singular matrices are rejected. A zero accelerometer matrix
+means "no accelerometer calibration": the driver uses raw axes and skips the
+magnitude gate. A zero bias is valid and disables auto-bias.
+
+SCD and blob are separate product paths. When a valid blob is loaded the SCD
+is not parsed or used for calibration; it is still requested and exposed
+through sysfs for diagnostics. The blob carries its own report period.
+Without a blob the SCD supplies it.
 
 Firmware lookup order:
 
@@ -55,22 +73,24 @@ Firmware lookup order:
 ### Capturing a calibration
 
 Load the module with `imu_evdev=1` and use the tools in
-[scripts.md](scripts.md#calibration). Install the blob under `/lib/firmware/`.
-A valid blob overrides the SCD gyro scale/bias for that unit.
+[scripts.md](scripts.md#calibration). Install the converted v2 blob under
+`/lib/firmware/`.
 
 ## Algorithm
 
 All report-path calculations use Q16.16 fixed point.
 
 - Correct the gyro by bias and map it to the device frame.
-- Scale the accelerometer by its per-axis counts/g (when known), apply the
-  accelerometer matrix and normalize; the sensor reports specific force, so
-  this is the up vector.
-- Track gravity with the gyro and correct it with the accelerometer. Ignore a
-  sample when its scaled magnitude is far from 1g. While still, replace the
-  estimate with the accelerometer; otherwise correct toward it. A new estimate
-  learns fast until a still sample confirms it, then tracks slowly, so a bad
-  startup sample is repaired without putting the remote down.
+- Subtract the accelerometer bias and apply its calibration matrix. The SCD
+  path builds this matrix from the SCD rotation and per-axis counts/g; the
+  blob path takes the matrix from the blob. Normalize the result; the sensor
+  reports specific force, so this is the up vector.
+- Track gravity with the gyro and correct it with the accelerometer. When the
+  calibration matrix is scale-valid, reject a sample whose magnitude is more
+  than 0.15g away from 1g; if no scale is known, skip the magnitude gate. While
+  still, replace the estimate with the accelerometer; otherwise correct toward
+  it. A new estimate learns fast until a still sample confirms it, then tracks
+  slowly, so a bad startup sample is repaired without putting the remote down.
 - Build the cursor basis from the current up vector and the fixed pointing
   axis `p`. Motion is `omega x p` projected on that basis, so a roll around
   `p` cancels. No stored screen-forward or initial yaw is used.

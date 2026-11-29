@@ -77,73 +77,6 @@ static double gravity_angle_deg(const s64 g[3], const s16 accel[3])
 	return acos(dot) * 180.0 / M_PI;
 }
 
-static struct lg_magic_airmouse_state make_state(void)
-{
-	struct lg_magic_airmouse_state state;
-
-	lgmagic_airmouse_init(&state);
-
-	state.gyro_scale[0] = q16(GYRO_SCALE);
-	state.gyro_scale[1] = q16(GYRO_SCALE);
-	state.gyro_scale[2] = q16(GYRO_SCALE);
-	state.gyro_valid = 1;
-	state.sensitivity_x = 1000LL << LGMAGIC_FP_SHIFT;
-	state.sensitivity_y = 1000LL << LGMAGIC_FP_SHIFT;
-	state.dt = LGMAGIC_FP_ONE;
-	state.threshold = 100 * LGMAGIC_FP_ONE;
-
-	return state;
-}
-
-/*
- * The pre-SCD working driver used exactly dx = +gyro_z * scale_z and
- * dy = +gyro_x * scale_x.  These tests pin that mapping down: changing
- * the axis or the sign must fail here, not on the user's desk.
- */
-static void test_baseline_axes_and_signs(void)
-{
-	struct lg_magic_airmouse_state state;
-	s16 gyro[3];
-	s16 mouse[2];
-
-	/* Only gyro_z: horizontal motion, no vertical coupling. */
-	state = make_state();
-	gyro[0] = 0;
-	gyro[1] = 0;
-	gyro[2] = 1000;
-	lgmagic_calc_mouse(&state, gyro, mouse);
-	CHECK(mouse[0] > 0);
-	CHECK(mouse[1] == 0);
-
-	/* Only gyro_x: vertical motion, no horizontal coupling. */
-	state = make_state();
-	gyro[0] = 1000;
-	gyro[1] = 0;
-	gyro[2] = 0;
-	lgmagic_calc_mouse(&state, gyro, mouse);
-	CHECK(mouse[0] == 0);
-	CHECK(mouse[1] > 0);
-
-	/* Negative rates move in the opposite direction. */
-	state = make_state();
-	gyro[0] = -1000;
-	gyro[1] = 0;
-	gyro[2] = -1000;
-	lgmagic_calc_mouse(&state, gyro, mouse);
-	CHECK(mouse[0] < 0);
-	CHECK(mouse[1] < 0);
-
-	/* gyro_y must not leak into either cursor axis. */
-	state = make_state();
-	gyro[0] = 0;
-	gyro[1] = 1000;
-	gyro[2] = 0;
-	lgmagic_calc_mouse(&state, gyro, mouse);
-	CHECK(mouse[0] == 0);
-	CHECK(mouse[1] == 0);
-}
-
-
 static struct lg_magic_airmouse_state make_gravity_state(void)
 {
 	struct lg_magic_airmouse_state state;
@@ -152,18 +85,13 @@ static struct lg_magic_airmouse_state make_gravity_state(void)
 	state.gyro_matrix[0][0] = q16(GYRO_SCALE);
 	state.gyro_matrix[1][1] = q16(GYRO_SCALE);
 	state.gyro_matrix[2][2] = q16(GYRO_SCALE);
-	state.gyro_scale[0] = q16(GYRO_SCALE);
-	state.gyro_scale[1] = q16(GYRO_SCALE);
-	state.gyro_scale[2] = q16(GYRO_SCALE);
-	state.gyro_matrix_valid = 1;
-	state.gyro_valid = 1;
 	/* Canonical pointing axis for raw +Y under Rz90. */
 	state.pointing[0] = -LGMAGIC_FP_ONE;
 	state.pointing[1] = 0;
 	state.pointing[2] = 0;
 	state.sensitivity_x = 1000LL << LGMAGIC_FP_SHIFT;
 	state.sensitivity_y = 1000LL << LGMAGIC_FP_SHIFT;
-	state.dt = LGMAGIC_DEFAULT_DT;
+	state.dt = q16(0.01);
 	/* Isolate the projection geometry from the accelerometer correction. */
 	state.gravity_valid = 1;
 	state.gravity[2] = -LGMAGIC_FP_ONE;
@@ -171,11 +99,12 @@ static struct lg_magic_airmouse_state make_gravity_state(void)
 	state.gravity_gain_fast = 0;
 	state.deadzone = 0;
 	state.threshold = 100 * LGMAGIC_FP_ONE;
-	/* Per-axis test scale: 41 counts/g is convenient for the raw vectors. */
-	state.accel_scale[0] = q16(41.0);
-	state.accel_scale[1] = q16(41.0);
-	state.accel_scale[2] = q16(41.0);
-	state.accel_gate = q16(0.15);
+	/* Per-axis test transform: 41 counts/g is convenient for raw vectors. */
+	state.accel_matrix[0][0] = q16(9.80665 / 41.0);
+	state.accel_matrix[1][1] = q16(9.80665 / 41.0);
+	state.accel_matrix[2][2] = q16(9.80665 / 41.0);
+	state.accel_matrix_valid = 1;
+	state.accel_gate = LGMAGIC_ACCEL_GATE_Q16;
 
 	return state;
 }
@@ -320,9 +249,15 @@ static void test_scd_accel_scale_accepts_1g_orientations(void)
 	{
 		struct lg_magic_airmouse_state state = make_gravity_state();
 
-		state.accel_scale[0] = q16(33.711);
-		state.accel_scale[1] = q16(33.711);
-		state.accel_scale[2] = q16(43.805);
+		s64 remap[3][3] = {
+			{ LGMAGIC_FP_ONE, 0, 0 },
+			{ 0, LGMAGIC_FP_ONE, 0 },
+			{ 0, 0, LGMAGIC_FP_ONE },
+		};
+		s64 scales[3] = { q16(33.711), q16(33.711), q16(43.805) };
+
+		lgmagic_build_accel_transform(state.accel_matrix, remap, scales);
+		state.accel_matrix_valid = 1;
 		state.gravity_valid = 0;
 
 		lgmagic_calc_mouse_gravity(&state, zero, vectors[i], mouse);
@@ -338,9 +273,8 @@ static void test_gravity_without_scale_skips_gate(void)
 	s16 mouse[2];
 
 	state.gravity_valid = 0;
-	state.accel_scale[0] = 0;
-	state.accel_scale[1] = 0;
-	state.accel_scale[2] = 0;
+	state.accel_matrix_valid = 0;
+	state.accel_gate = 0;
 
 	lgmagic_calc_mouse_gravity(&state, zero, high, mouse);
 	CHECK(state.gravity_valid == 1);
@@ -442,7 +376,7 @@ static void test_fallback_basis_uses_remap(void)
 	s64 rz90[3][3];
 
 	make_rz90(rz90);
-	lgmagic_airmouse_set_remap(&state, rz90);
+	lgmagic_airmouse_set_gyro_frame(&state, rz90);
 
 	/* raw +Y (pointing), raw +z (X) and raw +x (Y) in the device frame. */
 	CHECK(llabs(state.pointing[0] + LGMAGIC_FP_ONE) < 8);
@@ -456,6 +390,15 @@ static void test_fallback_basis_uses_remap(void)
 	CHECK(llabs(state.fallback_vertical[0]) < 8);
 	CHECK(llabs(state.fallback_vertical[1] - LGMAGIC_FP_ONE) < 8);
 	CHECK(llabs(state.fallback_vertical[2]) < 8);
+
+	/* The SCD path passes the scaled gyro matrix, not a separate remap. */
+	make_rz90_scaled(rz90, GYRO_SCALE);
+	lgmagic_airmouse_set_gyro_frame(&state, rz90);
+	CHECK(llabs(state.pointing[0] + LGMAGIC_FP_ONE) < 8);
+	CHECK(llabs(state.pointing[1]) < 8);
+	CHECK(llabs(state.pointing[2]) < 8);
+	CHECK(llabs(state.fallback_right[2] - LGMAGIC_FP_ONE) < 8);
+	CHECK(llabs(state.fallback_vertical[1] - LGMAGIC_FP_ONE) < 8);
 }
 
 
@@ -472,6 +415,7 @@ static void test_accel_up_vector_uses_matrix(void)
 
 	make_rz90(state.accel_matrix);
 	state.accel_matrix_valid = 1;
+	state.accel_gate = 0;
 	state.gravity_valid = 0;
 	lgmagic_calc_mouse_gravity(&state, zero, accel, mouse);
 
@@ -541,8 +485,9 @@ static void test_remap_keeps_projection(void)
 	make_rz90_scaled(state.gyro_matrix, GYRO_SCALE);
 	make_rz90(state.accel_matrix);
 	state.accel_matrix_valid = 1;
+	state.accel_gate = 0;
 	make_rz90(remap);
-	lgmagic_airmouse_set_remap(&state, remap);
+	lgmagic_airmouse_set_gyro_frame(&state, remap);
 
 	lgmagic_calc_mouse_gravity(&state, gyro, up, mouse);
 
@@ -552,8 +497,9 @@ static void test_remap_keeps_projection(void)
 
 static void test_auto_bias_converges(void)
 {
-	struct lg_magic_airmouse_state state = make_state();
+	struct lg_magic_airmouse_state state = make_gravity_state();
 	s16 gyro[3] = { 100, -100, 50 };
+	s16 up[3] = { 0, 0, -41 };
 	s16 mouse[2];
 	int i;
 
@@ -562,7 +508,7 @@ static void test_auto_bias_converges(void)
 	state.zero_rate = q16(1000.0);
 
 	for (i = 0; i < 40; i++)
-		lgmagic_calc_mouse(&state, gyro, mouse);
+		lgmagic_calc_mouse_gravity(&state, gyro, up, mouse);
 
 	CHECK(llabs(state.gyro_bias[0] - q16(100.0)) < 2);
 	CHECK(llabs(state.gyro_bias[1] - q16(-100.0)) < 2);
@@ -603,7 +549,7 @@ static void write_scd_matrix(u8 *scd, size_t first_float,
 static void test_scd_matrix_validation(void)
 {
 	u8 scd[LGMAGIC_SCD_SIZE];
-	s64 gyro[3][3], accel[3][3], remap[3][3], gyro_scale[3];
+	s64 gyro[3][3], accel_remap[3][3];
 	s64 accel_scale[3], sample_dt;
 	double gm[3][3] = {
 		{ 0.001, 0.0, 0.0 },
@@ -622,52 +568,47 @@ static void test_scd_matrix_validation(void)
 	write_scd_matrix(scd, 24, gm);
 	write_scd_matrix(scd, 2, am);
 
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == 0);
 	CHECK(sample_dt == q16(0.01));
-	CHECK(llabs(gyro_scale[0] - q16(0.001)) <= 1);
-	CHECK(llabs(gyro_scale[1] - q16(0.001)) <= 1);
-	CHECK(llabs(gyro_scale[2] - q16(0.001)) <= 1);
+	CHECK(llabs(gyro[0][0] - q16(0.001)) <= 1);
+	CHECK(llabs(gyro[1][1] - q16(0.001)) <= 1);
+	CHECK(llabs(gyro[2][2] - q16(0.001)) <= 1);
 
 	/* A zero tail leaves the accelerometer scale unknown. */
 	CHECK(accel_scale[0] == 0);
 	CHECK(accel_scale[1] == 0);
 	CHECK(accel_scale[2] == 0);
 
-	/* A missing/garbage sample period falls back to the 10 ms default. */
+	/* An implausible sample period rejects the whole table. */
 	put_float(scd + 9, 0.0f);
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
-					 &sample_dt) == 0);
-	CHECK(sample_dt == LGMAGIC_DEFAULT_DT);
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+				 accel_remap, accel_scale,
+				 &sample_dt) == -EINVAL);
 	put_float(scd + 9, 0.01f);
 
-	/* Per-axis scales are preserved in the raw-axis gyro scales. */
+	/* Per-axis scales are preserved in the gyro matrix. */
 	gm[0][0] = 0.0005;
 	gm[1][1] = 0.001;
 	gm[2][2] = 0.0015;
 	write_scd_matrix(scd, 24, gm);
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == 0);
 	CHECK(llabs(gyro[0][0] - q16(0.0005)) <= 1);
 	CHECK(llabs(gyro[1][1] - q16(0.001)) <= 1);
 	CHECK(llabs(gyro[2][2] - q16(0.0015)) <= 1);
-	CHECK(llabs(gyro_scale[0] - q16(0.0005)) <= 1);
-	CHECK(llabs(gyro_scale[1] - q16(0.001)) <= 1);
-	CHECK(llabs(gyro_scale[2] - q16(0.0015)) <= 1);
 
 	/* Short payloads and wrong headers are rejected. */
-	CHECK(lgmagic_parse_scd_matrices(scd, LGMAGIC_SCD_SIZE - 1, gyro,
-					 accel, remap, gyro_scale,
-					 accel_scale, &sample_dt) == -EINVAL);
-	CHECK(lgmagic_parse_scd_matrices(scd, 140, gyro, accel, remap,
-					 gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, LGMAGIC_SCD_SIZE - 1, gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == -EINVAL);
+	CHECK(lgmagic_parse_scd(scd, 140, gyro, accel_remap,
+					 accel_scale, &sample_dt) == -EINVAL);
 	scd[0] = 0xff;
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == -EINVAL);
 	scd[0] = 0x00;
 
@@ -676,8 +617,8 @@ static void test_scd_matrix_validation(void)
 	gm[1][1] = 0.001;
 	gm[2][2] = 0.001;
 	write_scd_matrix(scd, 24, gm);
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == -EINVAL);
 
 	/* A singular matrix is rejected. */
@@ -685,15 +626,15 @@ static void test_scd_matrix_validation(void)
 	gm[1][1] = 0.0;
 	gm[2][2] = 0.0;
 	write_scd_matrix(scd, 24, gm);
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == -EINVAL);
 }
 
 static void test_scd_independent_remaps(void)
 {
 	u8 scd[LGMAGIC_SCD_SIZE];
-	s64 gyro[3][3], accel[3][3], remap[3][3], gyro_scale[3];
+	s64 gyro[3][3], accel_remap[3][3];
 	s64 accel_scale[3], sample_dt;
 	double gm[3][3] = {
 		{ 0.0, -0.001, 0.0 },
@@ -712,17 +653,16 @@ static void test_scd_independent_remaps(void)
 	write_scd_matrix(scd, 24, gm);
 	write_scd_matrix(scd, 2, am);
 
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == 0);
 
-	/* The remap rotates the axes, but the raw-axis scales are unchanged. */
-	CHECK(llabs(remap[0][1] + LGMAGIC_FP_ONE) < 8);
-	CHECK(llabs(remap[1][0] - LGMAGIC_FP_ONE) < 8);
-	CHECK(llabs(remap[2][2] - LGMAGIC_FP_ONE) < 8);
-	CHECK(llabs(gyro_scale[0] - q16(0.001)) <= 1);
-	CHECK(llabs(gyro_scale[1] - q16(0.001)) <= 1);
-	CHECK(llabs(gyro_scale[2] - q16(0.001)) <= 1);
+	CHECK(llabs(gyro[0][1] + q16(0.001)) <= 1);
+	CHECK(llabs(gyro[1][0] - q16(0.001)) <= 1);
+	CHECK(llabs(gyro[2][2] - q16(0.001)) <= 1);
+	CHECK(llabs(accel_remap[0][0] - LGMAGIC_FP_ONE) <= 8);
+	CHECK(llabs(accel_remap[1][1] - LGMAGIC_FP_ONE) <= 8);
+	CHECK(llabs(accel_remap[2][2] - LGMAGIC_FP_ONE) <= 8);
 }
 
 static void test_scd_real_payload(void)
@@ -751,26 +691,22 @@ static void test_scd_real_payload(void)
 		0x40, 0x5d, 0xc4, 0x27, 0x40, 0x00, 0x48, 0x46, 0xc1, 0x64, 0x43, 0xc4,
 		0x3d, 0xa9, 0x58, 0xd1, 0x39, 0xe4, 0xba, 0xac,
 	};
-	s64 gyro[3][3], accel[3][3], remap[3][3], gyro_scale[3];
+	s64 gyro[3][3], accel_remap[3][3];
 	s64 accel_scale[3], sample_dt;
 	const double gs = 0.0010652969358488917;
-	const double as = 78.4000015258789;
-	int i;
 
-	CHECK(lgmagic_parse_scd_matrices(scd, sizeof(scd), gyro, accel,
-					 remap, gyro_scale, accel_scale,
+	CHECK(lgmagic_parse_scd(scd, sizeof(scd), gyro,
+					 accel_remap, accel_scale,
 					 &sample_dt) == 0);
 	CHECK(sample_dt == q16(0.01));
 	CHECK(llabs(gyro[0][1] + q16(gs)) <= 1);
 	CHECK(llabs(gyro[1][0] - q16(gs)) <= 1);
 	CHECK(llabs(gyro[2][2] - q16(gs)) <= 1);
-	CHECK(llabs(accel[0][1] + q16(as)) <= 2);
-	CHECK(llabs(accel[1][0] - q16(as)) <= 2);
-	CHECK(llabs(accel[2][2] - q16(as)) <= 2);
 
-	/* The column norms are the per-raw-axis gyro scales. */
-	for (i = 0; i < 3; i++)
-		CHECK(llabs(gyro_scale[i] - q16(gs)) <= 1);
+	/* The accelerometer rotation is the same Rz90. */
+	CHECK(llabs(accel_remap[0][1] + LGMAGIC_FP_ONE) <= 8);
+	CHECK(llabs(accel_remap[1][0] - LGMAGIC_FP_ONE) <= 8);
+	CHECK(llabs(accel_remap[2][2] - LGMAGIC_FP_ONE) <= 8);
 
 	/*
 	 * The SCD tail gives counts/g = g * reference / coefficient:
@@ -781,65 +717,133 @@ static void test_scd_real_payload(void)
 	CHECK(llabs(accel_scale[2] - q16(43.805)) <= q16(0.2));
 }
 
-static struct lgmagic_calib_blob make_blob(void)
+static struct lgmagic_calib_blob_v2 make_blob_v2(void)
 {
-	struct lgmagic_calib_blob blob;
+	struct lgmagic_calib_blob_v2 blob;
 
 	memset(&blob, 0, sizeof(blob));
-	blob.magic = LGMAGIC_CALIB_MAGIC;
-	blob.version = LGMAGIC_CALIB_VERSION;
+	blob.magic = LGMAGIC_CALIB_MAGIC_V2;
+	blob.version = LGMAGIC_CALIB_VERSION_V2;
 	blob.size = sizeof(blob);
 	blob.gyro_bias[0] = (u32)(s32)q16(1.5);
 	blob.gyro_bias[1] = (u32)(s32)q16(-2.25);
 	blob.gyro_bias[2] = (u32)(s32)q16(3.0);
-	blob.gyro_scale[0] = (u32)(s32)q16(0.07);
-	blob.gyro_scale[1] = (u32)(s32)q16(0.08);
-	blob.gyro_scale[2] = (u32)(s32)q16(0.09);
-	blob.alpha = (u32)(s32)q16(0.2);
-	blob.mouse_k = (u32)(s32)q16(0.5);
+	blob.gyro_matrix[0] = (u32)(s32)q16(0.001);
+	blob.gyro_matrix[4] = (u32)(s32)q16(0.002);
+	blob.gyro_matrix[8] = (u32)(s32)q16(0.003);
+	blob.accel_bias[0] = (u32)(s32)q16(2.0);
+	blob.accel_bias[1] = (u32)(s32)q16(3.0);
+	blob.accel_bias[2] = (u32)(s32)q16(1.0);
+	blob.accel_matrix[0] = (u32)(s32)q16(0.296441);
+	blob.accel_matrix[4] = (u32)(s32)q16(0.290994);
+	blob.accel_matrix[8] = (u32)(s32)q16(0.227521);
+	blob.sample_dt = (u32)(s32)q16(0.02);
 
 	return blob;
 }
 
-static void test_phys_calib_parse(void)
+static void test_calib_blob_v2(void)
 {
-	const double pi = 3.14159265358979323846;
-	struct lgmagic_calib_blob blob = make_blob();
-	s64 bias[3], scale[3];
+	struct lgmagic_calib_blob_v2 blob = make_blob_v2();
+	struct lgmagic_calib_data out;
 
-	CHECK(lgmagic_parse_calib_phys(bias, scale, (const u8 *)&blob,
-				       sizeof(blob)) == 0);
-	CHECK(bias[0] == q16(1.5));
-	CHECK(bias[1] == q16(-2.25));
-	CHECK(bias[2] == q16(3.0));
-	CHECK(llabs(scale[0] - q16(0.07 * pi / 180.0)) <= 1);
-	CHECK(llabs(scale[1] - q16(0.08 * pi / 180.0)) <= 1);
-	CHECK(llabs(scale[2] - q16(0.09 * pi / 180.0)) <= 1);
+	CHECK(sizeof(struct lgmagic_calib_blob_v2) == 108);
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == 0);
+	CHECK(out.accel_valid == 1);
+	CHECK(out.gyro_bias[0] == q16(1.5));
+	CHECK(out.gyro_matrix[0][0] == q16(0.001));
+	CHECK(out.gyro_matrix[1][1] == q16(0.002));
+	CHECK(out.gyro_matrix[2][2] == q16(0.003));
+	CHECK(out.accel_bias[0] == q16(2.0));
+	CHECK(out.accel_bias[1] == q16(3.0));
+	CHECK(out.accel_bias[2] == q16(1.0));
+	CHECK(out.accel_matrix[0][0] == q16(0.296441));
+	CHECK(out.accel_matrix[1][1] == q16(0.290994));
+	CHECK(out.accel_matrix[2][2] == q16(0.227521));
+	CHECK(out.sample_dt == q16(0.02));
 
-	/* zero/negative scale marks the blob as broken */
-	blob = make_blob();
-	blob.gyro_scale[0] = 0;
-	CHECK(lgmagic_parse_calib_phys(bias, scale, (const u8 *)&blob,
-				       sizeof(blob)) == -EINVAL);
+	/* The blob must carry a valid report period. */
+	blob = make_blob_v2();
+	blob.sample_dt = 0;
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
 
-	blob = make_blob();
-	blob.gyro_scale[0] = (u32)(s32)q16(-0.07);
-	CHECK(lgmagic_parse_calib_phys(bias, scale, (const u8 *)&blob,
-				       sizeof(blob)) == -EINVAL);
+	/* A zero accel matrix means "no accelerometer calibration". */
+	blob = make_blob_v2();
+	memset(blob.accel_matrix, 0, sizeof(blob.accel_matrix));
+	memset(blob.accel_bias, 0, sizeof(blob.accel_bias));
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == 0);
+	CHECK(out.accel_valid == 0);
 
-	/* bad header and truncated payload */
-	blob = make_blob();
+	/* Bad header/version/size and non-physical matrices are rejected. */
+	blob = make_blob_v2();
+	blob.version = 3;
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
+
+	blob = make_blob_v2();
 	blob.magic = 0;
-	CHECK(lgmagic_parse_calib_phys(bias, scale, (const u8 *)&blob,
-				       sizeof(blob)) == -EINVAL);
-	blob = make_blob();
-	CHECK(lgmagic_parse_calib_phys(bias, scale, (const u8 *)&blob,
-				       sizeof(blob) - 1) == -EINVAL);
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
+
+	blob = make_blob_v2();
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob) - 1,
+				       &out) == -EINVAL);
+
+	blob = make_blob_v2();
+	blob.sample_dt = (u32)(s32)q16(0.2);
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
+
+	blob = make_blob_v2();
+	blob.gyro_matrix[0] = (u32)(s32)q16(-0.001);
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
+
+	blob = make_blob_v2();
+	blob.accel_matrix[0] = 0;
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &out) == -EINVAL);
+}
+
+
+/* The v2 blob's accel matrix/bias must accept the measured 1g orientations. */
+static void test_calib_blob_v2_gate(void)
+{
+	static const s16 vectors[][3] = {
+		{ 1, 0, -42 }, { 0, 5, 44 }, { -31, 4, -3 },
+		{ 35, 3, 3 }, { 1, 35, -5 }, { -1, -29, -3 },
+	};
+	struct lgmagic_calib_blob_v2 blob = make_blob_v2();
+	struct lgmagic_calib_data calib;
+	s16 zero[3] = { 0, 0, 0 };
+	s16 mouse[2];
+	unsigned int i;
+
+	CHECK(lgmagic_parse_calib_blob((const u8 *)&blob, sizeof(blob),
+				       &calib) == 0);
+	CHECK(calib.accel_valid == 1);
+
+	for (i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++)
+	{
+		struct lg_magic_airmouse_state state = make_gravity_state();
+
+		memcpy(state.accel_matrix, calib.accel_matrix,
+		       sizeof(state.accel_matrix));
+		memcpy(state.accel_bias, calib.accel_bias,
+		       sizeof(state.accel_bias));
+		state.accel_matrix_valid = 1;
+		state.gravity_valid = 0;
+
+		lgmagic_calc_mouse_gravity(&state, zero, vectors[i], mouse);
+		CHECK(state.gravity_valid == 1);
+	}
 }
 
 int main(void)
 {
-	test_baseline_axes_and_signs();
 	test_gravity_projection_matches_baseline();
 	test_gravity_seed_and_recovery();
 	test_scd_accel_scale_accepts_1g_orientations();
@@ -854,7 +858,8 @@ int main(void)
 	test_scd_matrix_validation();
 	test_scd_independent_remaps();
 	test_scd_real_payload();
-	test_phys_calib_parse();
+	test_calib_blob_v2();
+	test_calib_blob_v2_gate();
 
 	if (failures) {
 		fprintf(stderr, "%d test(s) failed\n", failures);
