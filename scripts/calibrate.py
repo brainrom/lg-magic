@@ -11,6 +11,7 @@ import sys
 def load_imu_csv(filename):
     a = []
     g = []
+    dts = []
     with open(filename, newline='') as f:
         reader = csv.reader(f)
         for row in reader:
@@ -21,9 +22,17 @@ def load_imu_csv(filename):
                 g.append([float(row[5]), float(row[6]), float(row[7])])
             except ValueError:
                 continue  # skip invalid lines
-    return np.array(a), np.array(g)
+            try:
+                dt = float(row[1])
+            except ValueError:
+                continue
+            if np.isfinite(dt) and dt > 0:
+                dts.append(dt)
+    sample_dt = float(np.median(dts)) if dts else None
+    return np.array(a), np.array(g), sample_dt
 
-def save_calibration_json(filename, bias=[], matrix=[], gyro_bias=[0,0,0]):
+def save_calibration_json(filename, bias=[], matrix=[], gyro_bias=[0,0,0],
+                          sample_dt=None):
     bias_list = [float(f"{v:.6f}") for v in bias]
     matrix_list = [[float(f"{v:.6f}") for v in row] for row in matrix]
     calib_dict = {
@@ -37,6 +46,8 @@ def save_calibration_json(filename, bias=[], matrix=[], gyro_bias=[0,0,0]):
             "scale" : [1,1,1]
         }
     }
+    if sample_dt is not None:
+        calib_dict["dt"] = float(f"{sample_dt:.6f}")
     with open(filename, "w") as f:
         json.dump(calib_dict, f, indent=4)
     print(f"Calibration saved to {filename}")
@@ -90,13 +101,15 @@ def main():
     args = parser.parse_args()
 
     try:
-        accel_samples, gyro_samples = load_imu_csv(args.csv_file)
+        accel_samples, gyro_samples, sample_dt = load_imu_csv(args.csv_file)
         if args.accel:
             b_calib, M_calib = calibrate_accel(accel_samples)
-            save_calibration_json(args.output_file, b_calib, M_calib)
+            save_calibration_json(args.output_file, b_calib, M_calib,
+                                  sample_dt=sample_dt)
         elif args.gyro:
             g_bias = calibrate_gyro_bias(gyro_samples)
-            save_calibration_json(args.output_file, gyro_bias=g_bias)
+            save_calibration_json(args.output_file, gyro_bias=g_bias,
+                                  sample_dt=sample_dt)
         else:
             print("You need to select --accel or --gyro")
     except Exception as e:
