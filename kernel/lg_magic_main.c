@@ -157,8 +157,8 @@ static const struct {
 	{ 0x8006, KEY_RIGHT },
 	{ 0x8007, KEY_LEFT },
 	{ 0x8009, KEY_MUTE },
-	{ 0x800B, KEY_SWITCHVIDEOMODE }, // Input/source
-	{ 0x80A1, KEY_SWITCHVIDEOMODE }, // Input/source
+	{ 0x800B, KEY_VIDEO_NEXT }, /* Input/source */
+	{ 0x80A1, KEY_VIDEO_NEXT }, /* Input/source */
 	{ 0x8024, KEY_PROG4 }, // YouTube
 	{ 0x8028, KEY_BACK },
 	{ 0x8029, KEY_FAVORITES }, // Heart button
@@ -178,7 +178,7 @@ static const struct {
 	{ 0x8071, KEY_GREEN },
 	{ 0x8072, KEY_RED },
 	{ 0x807B, KEY_NEWS }, // News
-	{ 0x807C, KEY_HOME },
+	{ 0x807C, KEY_HOMEPAGE },
 	{ 0x8081, KEY_VIDEO }, // MOVIES
 	{ 0x8098, KEY_CONTEXT_MENU }, // STB MENU
 	{ 0x80AB, KEY_PROGRAM },
