@@ -18,6 +18,7 @@
 #include <linux/build_bug.h>
 #include <asm/byteorder.h>
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -49,11 +50,11 @@ s64 lgmagic_degps_to_radps(s64 degps)
 s64 lgmagic_radps_to_degps(s64 radps)
 {
 	if (radps >= 0)
-		return (radps + LGMAGIC_DEG_TO_RAD_Q16 / 2) /
-		       LGMAGIC_DEG_TO_RAD_Q16;
+		return div_s64(radps + LGMAGIC_DEG_TO_RAD_Q16 / 2,
+			       LGMAGIC_DEG_TO_RAD_Q16);
 
-	return -((-radps + LGMAGIC_DEG_TO_RAD_Q16 / 2) /
-		 LGMAGIC_DEG_TO_RAD_Q16);
+	return -div_s64(-radps + LGMAGIC_DEG_TO_RAD_Q16 / 2,
+			LGMAGIC_DEG_TO_RAD_Q16);
 }
 
 static u32 lgmagic_get_le32(const u8 *p)
@@ -160,7 +161,7 @@ static int lgmagic_vec_normalize(s64 v[3])
 		return -EINVAL;
 
 	for (i = 0; i < 3; i++)
-		v[i] = (v[i] * LGMAGIC_FP_ONE) / (s64)n;
+		v[i] = div64_s64(v[i] * LGMAGIC_FP_ONE, (s64)n);
 
 	return 0;
 }
@@ -177,7 +178,7 @@ static int lgmagic_accel_unit(const s16 a[3], s64 out[3])
 		return -EINVAL;
 
 	for (i = 0; i < 3; i++)
-		out[i] = ((s64)a[i] * LGMAGIC_FP_ONE) / (s64)n;
+		out[i] = div64_s64((s64)a[i] * LGMAGIC_FP_ONE, (s64)n);
 
 	return 0;
 }
@@ -246,11 +247,11 @@ static int lgmagic_mat3_normalize(const s64 m[3][3], bool columns,
 		{
 			s64 den = columns ? n[j] : n[i];
 
-			r[i][j] = (m[i][j] * LGMAGIC_FP_ONE) / den;
+			r[i][j] = div64_s64(m[i][j] * LGMAGIC_FP_ONE, den);
 		}
 	}
 
-	*average = (sum + 1) / 3;
+	*average = div_s64(sum + 1, 3);
 	return 0;
 }
 
@@ -364,7 +365,7 @@ int lgmagic_parse_scd(const u8 *scd, size_t size,
 	static const u8 magic[5] = { 0x00, 0x04, 0x01, 0x05, 0x00 };
 	const size_t base = LGMAGIC_SCD_FLOAT_BASE;
 	s64 gm[3][3], am[3][3], am_remap[3][3];
-	s64 sample, ref[3], coeff[3];
+	s64 sample, ref[3], coeff[3], cpg;
 	bool scale_ok = true;
 	int i;
 
@@ -420,8 +421,7 @@ int lgmagic_parse_scd(const u8 *scd, size_t size,
 	{
 		for (i = 0; i < 3; i++)
 		{
-			s64 cpg = (LGMAGIC_EARTH_G_Q16 * ref[i]) / coeff[i];
-
+			cpg = div64_s64(LGMAGIC_EARTH_G_Q16 * ref[i], coeff[i]);
 			if (cpg < LGMAGIC_FP_ONE ||
 			    cpg > 10000 * LGMAGIC_FP_ONE)
 				scale_ok = false;
@@ -459,8 +459,9 @@ void lgmagic_build_accel_transform(s64 out[3][3],
 			if (counts_per_g[j] <= 0)
 				out[i][j] = 0;
 			else
-				out[i][j] = (LGMAGIC_EARTH_G_Q16 *
-					     remap[i][j]) / counts_per_g[j];
+				out[i][j] = div64_s64(LGMAGIC_EARTH_G_Q16 *
+						      remap[i][j],
+						      counts_per_g[j]);
 		}
 	}
 }
