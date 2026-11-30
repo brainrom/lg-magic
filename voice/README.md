@@ -79,6 +79,35 @@ pw-record --target lg-magic-voice --rate 16000 --channels 1 --format s16 out.wav
 
 The module needs WirePlumber 0.5 or newer with `support.client-context`.
 
+### Without systemd
+
+`make -C voice WITH_SYSTEMD=0` builds `lgmagicd` alone, without libsystemd
+and without the WirePlumber module, so neither libsystemd nor libpipewire
+development files are needed. `make -C voice WITH_SYSTEMD=0 install` installs
+the daemon and the udev rule, and `install-fifo` adds the PipeWire drop-in
+`50-lg-magic-voice.conf`; the systemd unit, the sysusers entry, the D-Bus
+policy and the FIFO drop-in for the unit are left out.
+
+Such a daemon has no D-Bus interface and delivers PCM through the FIFO only,
+`/run/lgmagic/voice.pcm` by default, which PipeWire publishes as
+`lg-magic-voice-fifo` through `libpipewire-module-pipe-tunnel`, see
+[Optional FIFO fallback](#optional-fifo-fallback). This drops two things the
+systemd build provides:
+
+- the logind active-session check on `Acquire()`: the trust boundary is the
+  `lgmagic` group's access to the FIFO, which its members can both read and
+  write;
+- the arm-event side channel (`Armed`, `Disarmed`, `IsArmed`,
+  `IsStreaming`).
+
+This suits a single-user system such as an embedded media player. Per-session
+authorization on a host without systemd would need elogind or another session
+backend and is not part of this build.
+
+The service manager has to provide what the unit does: run the daemon as the
+`lgmagic` user, create `/run/lgmagic` for it, hand it the remote's hidraw node
+and put the PipeWire user in the `lgmagic` group.
+
 ## D-Bus control plane
 
 ```text
@@ -322,8 +351,9 @@ write `/run/lgmagic` and the hidraw node.
 
 ## Dependencies
 
-- libsbc, libudev, libsystemd (sd-bus), libpipewire-0.3
-- WirePlumber 0.5+ with `support.client-context`
+- libsbc, libudev
+- libsystemd (sd-bus) and libpipewire-0.3 unless built with `WITH_SYSTEMD=0`
+- WirePlumber 0.5+ with `support.client-context` for the WirePlumber module
 - PipeWire with `libpipewire-module-pipe-tunnel` for the optional FIFO
 - Build tools: a C compiler, `make` and `pkg-config`. Development package
   names vary by distribution: `libsbc-dev`, `libudev-dev`, `libsystemd-dev`
