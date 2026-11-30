@@ -38,7 +38,9 @@
 
 #include <libudev.h>
 #include <sbc/sbc.h>
+#ifdef LGMAGIC_WITH_SYSTEMD
 #include <systemd/sd-bus.h>
+#endif
 
 #define LGMAGIC_DRIVER			"lgmagic"
 
@@ -82,6 +84,7 @@
 #define LGMAGIC_STALL_MS		1500
 #define LGMAGIC_RETRY_MAX		3
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 /* Active-user lookups are cached for a short time: the PipeWire module
  * retries Acquire once a second, and any local process can call the method.
  * A cache keeps a failed logind or a caller loop from stalling the single
@@ -91,15 +94,18 @@
 #define LGMAGIC_ACTIVE_ERROR_MS		1000
 #define LGMAGIC_ACTIVE_CACHE_SIZE	4
 #define LGMAGIC_CHECK_LOG_MS		10000
+#endif
 
 /* Only report a stalled PCM consumer; an idle source has no reader at all
  * until an application starts recording.
  */
 #define LGMAGIC_DROP_LOG_MS		10000
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 #define LGMAGIC_DBUS_NAME		"org.lgmagic"
 #define LGMAGIC_DBUS_PATH		"/org/lgmagic/Voice1"
 #define LGMAGIC_DBUS_IFACE		"org.lgmagic.Voice1"
+#endif
 
 /* Stable Disarmed() reasons for services that use the arm-event side
  * channel without consuming PCM.
@@ -123,19 +129,23 @@ struct lgmagicd_client {
 	int64_t last_drop_log;
 };
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 struct lgmagicd_active {
 	uid_t uid;
 	int state;
 	int64_t checked;
 	bool valid;
 };
+#endif
 
 struct lgmagicd {
 	struct udev *udev;
 	struct udev_monitor *monitor;
+#ifdef LGMAGIC_WITH_SYSTEMD
 	sd_bus *bus;
 	sd_bus_slot *dbus_slot;
 	sd_bus_slot *name_slot;
+#endif
 	sbc_t sbc;
 
 	const char *pipe_path;
@@ -152,10 +162,12 @@ struct lgmagicd {
 	int lock_fd;
 	struct lgmagicd_client client;
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 	struct lgmagicd_active active_cache[LGMAGIC_ACTIVE_CACHE_SIZE];
 	unsigned int active_cache_next;
 	int last_check_error;
 	int64_t last_check_log;
+#endif
 
 	/* Product state: capture duration, keepalive, stall detection and
 	 * device rescanning.
@@ -454,6 +466,7 @@ static void lgmagicd_output(struct lgmagicd *d, const void *data, size_t size)
 	}
 }
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 static int lgmagicd_dbus_get_is_armed(sd_bus *bus, const char *path,
 				      const char *interface, const char *property,
 				      sd_bus_message *reply, void *userdata,
@@ -893,6 +906,24 @@ fail:
 
 	return ret;
 }
+#else
+static void lgmagicd_dbus_armed(struct lgmagicd *d)
+{
+	(void)d;
+}
+
+static void lgmagicd_dbus_disarmed(struct lgmagicd *d,
+				   enum lgmagicd_reason reason)
+{
+	(void)d;
+	(void)reason;
+}
+
+static void lgmagicd_dbus_props(struct lgmagicd *d)
+{
+	(void)d;
+}
+#endif
 
 static bool lgmagicd_is_voice(const int16_t *pcm, size_t frames,
 			      unsigned int threshold)
@@ -1514,9 +1545,11 @@ int main(int argc, char *argv[])
 		goto out_monitor;
 	}
 
+#ifdef LGMAGIC_WITH_SYSTEMD
 	ret = lgmagicd_dbus_setup(&d);
 	if (ret < 0)
 		goto out_monitor;
+#endif
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGINT, lgmagicd_signal);
@@ -1530,9 +1563,13 @@ int main(int argc, char *argv[])
 			{ .fd = d.fd, .events = POLLIN },
 			{ .fd = udev_monitor_get_fd(d.monitor),
 			  .events = POLLIN },
+#ifdef LGMAGIC_WITH_SYSTEMD
 			{ .fd = d.bus ? sd_bus_get_fd(d.bus) : -1,
 			  .events = POLLIN |
 				    (d.bus ? (sd_bus_get_events(d.bus) & POLLOUT) : 0) },
+#else
+			{ .fd = -1 },
+#endif
 		};
 		int n;
 
@@ -1554,6 +1591,7 @@ int main(int argc, char *argv[])
 		}
 		if (pfd[1].revents & POLLIN)
 			lgmagicd_udev_event(&d);
+#ifdef LGMAGIC_WITH_SYSTEMD
 		if (d.bus &&
 		    (pfd[2].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR))) {
 			unsigned int bus_budget = 64;
@@ -1575,6 +1613,7 @@ int main(int argc, char *argv[])
 			}
 			sd_bus_flush(d.bus);
 		}
+#endif
 
 		lgmagicd_tick(&d);
 	}
@@ -1583,12 +1622,14 @@ int main(int argc, char *argv[])
 		lgmagicd_disarm(&d, LGMAGIC_REASON_SHUTDOWN);
 
 out_monitor:
+#ifdef LGMAGIC_WITH_SYSTEMD
 	if (d.name_slot)
 		sd_bus_slot_unref(d.name_slot);
 	if (d.dbus_slot)
 		sd_bus_slot_unref(d.dbus_slot);
 	if (d.bus)
 		sd_bus_flush_close_unref(d.bus);
+#endif
 	udev_monitor_unref(d.monitor);
 out_udev:
 	udev_unref(d.udev);
